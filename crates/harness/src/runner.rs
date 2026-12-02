@@ -44,7 +44,7 @@ pub fn discover(
     let dir = solutions.join(year.to_string()).join(format!("{day:02}"));
     if !dir.is_dir() {
         bail!(
-            "no solution directory at {} — run `harness init {year} {day}` first",
+            "no solution directory at {} — run `harness init {year}/{day}` first",
             dir.display()
         );
     }

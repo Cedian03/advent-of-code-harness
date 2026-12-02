@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/aoc-archive", "crates/harness", "crates/llm-http"]
+members = ["crates/aoc-archive", "crates/harness"]
 default-members = ["crates/harness"]
 
 [workspace.package]

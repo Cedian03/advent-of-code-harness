@@ -1,10 +1,8 @@
 use harness::address::{self, Selection};
-use harness::agent::{Agent, AgentEvent, SolveReport};
 use harness::aoc::{
-    self, Aoc, ArchiveAoc, PartAvailability, RunReport, TaskId, TestReport, Verdict,
-    answer_from_stdout, open_part, part_availability, tests_from_puzzle,
+    self, SubmitStatus, TaskId, answer_from_stdout, part_availability, tests_from_puzzle,
 };
-use harness::model::{Model, OpenAiModel, ReplayModel};
+use harness::extract;
 use harness::part::{self, PartSelector};
 use harness::remote::{RemoteAoc, session_cookie_optional};
 use harness::runner;
@@ -24,7 +22,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "harness",
     version,
-    about = "Advent of Code harness: archive puzzles, scaffold a solution, test it against examples, run it on your input"
+    about = "Advent of Code support harness: fetch puzzles, scaffold a solution, test examples, run your input"
 )]
 struct Cli {
     /// Local puzzle archive (gitignored; inputs are personal).
@@ -58,12 +56,12 @@ enum Command {
     Show(ShowArgs),
     /// Report state: Events without a Selection, Days with one
     List(ListArgs),
-    /// Scaffold a solution for a day
+    /// Fetch a day and scaffold its solution workspace
     Init(InitArgs),
     /// Run the solution on examples or the real input
     Run(RunArgs),
-    /// Drive an LLM loop that writes, tests, and runs a solution
-    Solve(SolveArgs),
+    /// Post an answer to adventofcode.com
+    Submit(SubmitArgs),
     /// Pick the next day with a Part that is not Recorded
     Next(NextArgs),
 }
@@ -134,11 +132,36 @@ struct InitArgs {
     #[arg(value_parser = address::parse_day)]
     day: TaskId,
 
-    /// Copy a puzzle input into the archive (never committed).
+    /// Import a puzzle input instead of fetching it (never committed).
     #[arg(long)]
     input: Option<PathBuf>,
 
-    /// Overwrite an existing solve.rs.
+    /// Refetch the statement even if it is already cached.
+    #[arg(long)]
+    refresh: bool,
+
+    /// Scaffold from the cache without touching adventofcode.com.
+    #[arg(long)]
+    no_fetch: bool,
+
+    /// Force a fresh example extraction with the opencode CLI, ignoring the
+    /// cached result.
+    #[arg(long, conflicts_with = "no_extract")]
+    extract: bool,
+
+    /// Use only the local detector; never call the opencode CLI.
+    #[arg(long)]
+    no_extract: bool,
+
+    /// Model passed to `opencode run --model` for extraction.
+    #[arg(long)]
+    extract_model: Option<String>,
+
+    /// OpenCode executable used for extraction.
+    #[arg(long, default_value = "opencode")]
+    opencode: PathBuf,
+
+    /// Overwrite generated files (solve.rs and examples/).
     #[arg(long)]
     force: bool,
 
@@ -171,58 +194,21 @@ struct NextArgs {
 }
 
 #[derive(Args)]
-struct SolveArgs {
-    /// Puzzle to solve, e.g. 2025/1.
+struct SubmitArgs {
+    /// Puzzle to submit, e.g. 2025/1.
     #[arg(value_parser = address::parse_day)]
     day: TaskId,
 
-    /// Which part(s) to solve: 1, 2, or all (default: all).
-    #[arg(long, value_parser = part::parse_part, default_value = "all")]
-    part: PartSelector,
+    /// Which part to submit: 1 or 2 (default: 1).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+    part: u8,
 
-    /// Wait for the Day to be released. The value caps the wait (default 24h).
-    #[arg(long, value_name = "DUR", num_args = 0..=1, default_missing_value = "24h")]
-    wait: Option<String>,
+    /// The answer. Omit to run the solution and submit its output.
+    answer: Option<String>,
 
-    /// Let the agent submit answers to adventofcode.com. Requires a Session.
-    #[arg(long, conflicts_with = "no_submit")]
-    submit: bool,
-
-    /// Record answers locally instead of submitting them.
+    /// Override the solution command used when no answer is given.
     #[arg(long)]
-    no_submit: bool,
-
-    /// Model id (or HARNESS_MODEL / OPENAI_MODEL).
-    #[arg(long)]
-    model: Option<String>,
-
-    /// OpenAI-compatible base URL (or HARNESS_BASE_URL / OPENAI_BASE_URL).
-    #[arg(long)]
-    base_url: Option<String>,
-
-    /// Replay assistant replies from a local JSON file instead of calling a model.
-    #[arg(long)]
-    replay: Option<PathBuf>,
-
-    /// Maximum model turns before giving up.
-    #[arg(long, default_value_t = 12)]
-    turns: u32,
-
-    /// Per-request model timeout in seconds.
-    #[arg(long, default_value_t = 180)]
-    timeout: u64,
-
-    /// Cap generated tokens per reply. 0 uses the model's/provider's default.
-    #[arg(long, default_value_t = 0)]
-    max_tokens: u32,
-
-    /// Suppress per-turn progress.
-    #[arg(long)]
-    quiet: bool,
-
-    /// Emit structured agent events as JSON lines on stderr.
-    #[arg(long)]
-    events: bool,
+    cmd: Option<String>,
 
     #[arg(long)]
     json: bool,
@@ -234,7 +220,8 @@ struct RunArgs {
     #[arg(value_parser = address::parse_day)]
     day: TaskId,
 
-    /// Run the detected example tests instead of the real input.
+    /// Run the example tests instead of the real input. This is also the
+    /// automatic fallback when no input is present.
     #[arg(long)]
     examples: bool,
 
@@ -242,16 +229,14 @@ struct RunArgs {
     #[arg(long)]
     cmd: Option<String>,
 
-    /// Which part(s) to run: 1, 2, or all (default: 1).
-    #[arg(long, value_parser = part::parse_part, default_value = "1")]
-    part: PartSelector,
+    /// Which part(s) to run: 1, 2, or all (default: all for --examples,
+    /// 1 for the real input).
+    #[arg(long, value_parser = part::parse_part)]
+    part: Option<PartSelector>,
 
     #[arg(long)]
     json: bool,
 }
-
-/// Submission is opt-in. The default lives here and nowhere else.
-const SUBMIT_BY_DEFAULT: bool = false;
 
 /// A usage or precondition error: the invocation is impossible, so exit 2.
 #[derive(Debug)]
@@ -305,13 +290,13 @@ fn run_cli(cli: Cli) -> Result<()> {
         Command::List(args) => list_command(args, &cli.archive, &cli.solutions),
         Command::Init(args) => init_command(args, &cli.archive, &cli.solutions),
         Command::Run(args) => run_command(args, &cli.archive, &cli.solutions, &cli.build_dir),
-        Command::Solve(args) => solve_command(args, &cli.archive, &cli.solutions, &cli.build_dir),
-        Command::Next(args) => next_command(args, &cli.archive, &cli.solutions, &cli.build_dir),
+        Command::Submit(args) => submit_command(args, &cli.archive, &cli.solutions, &cli.build_dir),
+        Command::Next(args) => next_command(args, &cli.archive, &cli.solutions),
     }
 }
 
 /// `.env` does not overwrite variables that are already exported. Surface that,
-/// because a stale `export HARNESS_BASE_URL=...` otherwise silently wins.
+/// because a stale `export AOC_SESSION=...` otherwise silently wins.
 fn warn_shadowed_env(path: &Path) {
     let Ok(entries) = dotenvy::from_path_iter(path) else {
         return;
@@ -651,7 +636,7 @@ fn refresh_stars(archive: &Path, years: &[u32], cookie: String, delay: Duration)
 }
 
 /// No Selection: one row per Event.
-fn list_events(archive: &Path, _solutions: &Path, json: bool) -> Result<()> {
+fn list_events(archive: &Path, solutions: &Path, json: bool) -> Result<()> {
     struct Row {
         year: u32,
         days: usize,
@@ -687,7 +672,13 @@ fn list_events(archive: &Path, _solutions: &Path, json: bool) -> Result<()> {
                 .iter()
                 .filter(|day| has_input(archive, year.year, day.day))
                 .count(),
-            tests: year.days.iter().map(|day| day.tests).sum(),
+            tests: year
+                .days
+                .iter()
+                .map(|day| {
+                    example_count(archive, solutions, TaskId::new(year.year, day.day)) as u32
+                })
+                .sum(),
             recorded: year
                 .days
                 .iter()
@@ -773,11 +764,7 @@ fn list_days(days: &[TaskId], archive: &Path, solutions: &Path, json: bool) -> R
                     .map(|puzzle| puzzle.title.clone())
                     .or_else(|| entry.and_then(|entry| entry.title.clone()))
                     .unwrap_or_else(|| "-".to_string()),
-                tests: puzzle
-                    .as_ref()
-                    .map(|puzzle| tests_from_puzzle(puzzle).len())
-                    .or_else(|| entry.map(|entry| entry.tests as usize))
-                    .unwrap_or(0),
+                tests: example_count(archive, solutions, *id),
                 part_two: puzzle.as_ref().is_some_and(|puzzle| puzzle.is_complete())
                     || entry.is_some_and(|entry| entry.parts_captured >= 2),
                 input: has_input(archive, id.year, id.day),
@@ -866,6 +853,55 @@ fn recorded_stars(archive: &Path, id: TaskId) -> u8 {
 
 fn init_command(args: InitArgs, archive: &Path, solutions: &Path) -> Result<()> {
     let id = args.day;
+
+    if !aoc::is_released(id.year, id.day) {
+        return Err(usage(format!(
+            "day {} of {} has not been released (unlocks {})",
+            id.day,
+            id.year,
+            aoc::release_label(id.year, id.day)
+        )));
+    }
+
+    let cookie = session_cookie_optional();
+    if !args.no_fetch {
+        if cookie.is_none() {
+            warning(
+                "no AOC_SESSION: public page only — no personal input, no Part Two; \
+                 run `harness input` to import one",
+            );
+        }
+        scrape::run(&ScrapeOptions {
+            years: vec![id.year],
+            days: Some([(id.year, id.day)].into_iter().collect()),
+            out_dir: archive.to_path_buf(),
+            delay: Duration::from_secs_f64(1.1),
+            refresh: args.refresh,
+            reparse: false,
+            cookie: cookie.clone(),
+        })?;
+    }
+
+    let day_dir = scrape::puzzle_dir(archive, id.year, id.day);
+    let puzzle = load_puzzle(archive, id.year, id.day).ok();
+    if puzzle.is_none() && !args.no_fetch {
+        warning(&format!(
+            "no statement could be captured for {id}; scaffolding from the template only"
+        ));
+    }
+
+    let input_path = if let Some(input) = &args.input {
+        let bytes = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+        if bytes.is_empty() {
+            return Err(usage("input is empty; nothing imported"));
+        }
+        Some(write_input(archive, id, &bytes)?)
+    } else {
+        None
+    };
+    let captured = day_dir.join("puzzle.json").is_file();
+    let has_input = aoc::input_path(archive, id).is_file();
+
     let dir = solutions
         .join(id.year.to_string())
         .join(format!("{:02}", id.day));
@@ -881,28 +917,64 @@ fn init_command(args: InitArgs, archive: &Path, solutions: &Path) -> Result<()> 
             .with_context(|| format!("writing {}", source.display()))?;
     }
 
-    let input_path = if let Some(input) = &args.input {
-        if fs::metadata(input)
-            .with_context(|| format!("reading {}", input.display()))?
-            .len()
-            == 0
-        {
-            return Err(usage("input is empty; nothing imported"));
+    let heuristic = puzzle.as_ref().map(tests_from_puzzle).unwrap_or_default();
+    let mut tests = heuristic.clone();
+    if !args.no_extract {
+        let statement_path = day_dir.join("puzzle.md");
+        match fs::read_to_string(&statement_path) {
+            Ok(statement) if !statement.trim().is_empty() => {
+                let cached = (!args.extract)
+                    .then(|| extract::cached_examples(archive, id, &statement))
+                    .flatten();
+                if let Some(cached) = cached {
+                    eprintln!("using cached OpenCode examples");
+                    tests = cached;
+                } else {
+                    eprintln!("extracting examples with opencode (this may take a moment)...");
+                    match extract::examples_with_opencode(
+                        &args.opencode,
+                        &statement_path,
+                        args.extract_model.as_deref(),
+                    ) {
+                        Ok(found) if !found.is_empty() => {
+                            eprintln!("extracted {} example(s) with opencode", found.len());
+                            if let Err(err) =
+                                extract::cache_examples(archive, id, &statement, &found)
+                            {
+                                warning(&format!("could not cache extracted examples: {err:#}"));
+                            }
+                            tests = found;
+                        }
+                        Ok(_) => {
+                            warning("opencode found no examples; keeping detected examples");
+                        }
+                        Err(err) => {
+                            warning(&format!(
+                                "opencode extraction failed ({err:#}); keeping detected examples"
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(_) => {
+                if args.extract {
+                    warning(&format!(
+                        "captured statement at {} is empty; cannot extract examples",
+                        statement_path.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                if args.extract {
+                    warning(&format!(
+                        "no captured statement at {} ({err}); cannot extract examples",
+                        statement_path.display()
+                    ));
+                }
+            }
         }
-        let target = scrape::puzzle_dir(archive, id.year, id.day).join("input.txt");
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(input, &target)
-            .with_context(|| format!("copying {} to {}", input.display(), target.display()))?;
-        Some(target)
-    } else {
-        None
-    };
-
-    let captured = scrape::puzzle_dir(archive, id.year, id.day)
-        .join("puzzle.json")
-        .is_file();
+    }
+    let examples = write_examples(&dir, &tests, args.force)?;
 
     if args.json {
         println!(
@@ -915,6 +987,8 @@ fn init_command(args: InitArgs, archive: &Path, solutions: &Path) -> Result<()> 
                 "created": created,
                 "input": input_path,
                 "captured": captured,
+                "has_input": has_input,
+                "examples": examples,
             }))?
         );
         return Ok(());
@@ -925,16 +999,89 @@ fn init_command(args: InitArgs, archive: &Path, solutions: &Path) -> Result<()> 
     } else {
         println!("solution already exists in {}", dir.display());
     }
+    if examples > 0 {
+        println!(
+            "wrote {examples} example case(s) -> {}",
+            dir.join("examples").display()
+        );
+    } else if !tests.is_empty() {
+        println!(
+            "kept existing examples in {} (use --force to replace)",
+            dir.join("examples").display()
+        );
+    } else {
+        println!("no example tests detected for {id}");
+    }
     if let Some(target) = &input_path {
         println!("imported input -> {}", target.display());
+    }
+    if has_input {
+        println!("input available in the archive");
+    } else if captured {
+        println!(
+            "note: no input for {id} — fetch it with a session or \
+             `harness input {id} --file <path>`"
+        );
     }
     if !captured {
         println!("note: no archived statement for {id} — run `harness scrape {id}`");
     }
-    println!("next: harness run {id} --examples");
+
+    println!();
+    println!("next:");
+    println!("  harness run {id} --examples");
+    println!("  harness run {id}");
     Ok(())
 }
 
+/// Materialize detected example tests next to the solution so they can be
+/// inspected and copied. Only a directory this function created (marked with
+/// `.generated`) is replaced; a hand-written `examples/` is left alone.
+fn write_examples(dir: &Path, tests: &[aoc::TestCase], force: bool) -> Result<usize> {
+    let examples = dir.join("examples");
+    let marker = examples.join(".generated");
+    if examples.exists() {
+        if marker.is_file() || force {
+            fs::remove_dir_all(&examples)
+                .with_context(|| format!("replacing {}", examples.display()))?;
+        } else {
+            warning(&format!(
+                "{} exists but was not generated by the harness; leaving it alone \
+                 (pass --force to replace)",
+                examples.display()
+            ));
+            return Ok(0);
+        }
+    }
+    if tests.is_empty() {
+        return Ok(0);
+    }
+
+    fs::create_dir_all(&examples).with_context(|| format!("creating {}", examples.display()))?;
+    fs::write(&marker, "generated by harness init\n")?;
+
+    let mut per_part: BTreeMap<u8, usize> = BTreeMap::new();
+    for test in tests {
+        let index = per_part.entry(test.part).or_insert(0);
+        *index += 1;
+        let case = examples
+            .join(format!("part{}", test.part))
+            .join(format!("{:02}", index));
+        fs::create_dir_all(&case).with_context(|| format!("creating {}", case.display()))?;
+        fs::write(case.join("input.txt"), test.input.as_bytes())
+            .with_context(|| format!("writing {}", case.join("input.txt").display()))?;
+        fs::write(
+            case.join("expected.txt"),
+            format!("{}\n", test.expected.trim()),
+        )
+        .with_context(|| format!("writing {}", case.join("expected.txt").display()))?;
+    }
+    Ok(tests.len())
+}
+
+/// Write a small wrapper that runs the examples and then the real input, from
+/// any working directory. An existing script is not overwritten without
+/// `--force`.
 fn input_command(args: InputArgs, archive: &Path) -> Result<()> {
     let id = args.day;
     let bytes = match &args.file {
@@ -1006,10 +1153,14 @@ fn print_task_bundle(
         None => full_statement,
     };
     let input = find_input(archive, id);
-    let tests: Vec<_> = tests_from_puzzle(&puzzle)
-        .into_iter()
-        .filter(|test| part.includes(test.part))
-        .collect();
+    let solution_dir = solutions
+        .join(id.year.to_string())
+        .join(format!("{:02}", id.day));
+    let mut tests = match aoc::load_examples(&solution_dir) {
+        Ok(tests) if !tests.is_empty() => tests,
+        _ => tests_from_puzzle(&puzzle),
+    };
+    tests.retain(|test| part.includes(test.part));
 
     let bundle = serde_json::json!({
         "year": id.year,
@@ -1029,16 +1180,30 @@ fn print_task_bundle(
 
 fn run_examples(args: &RunArgs, archive: &Path, solutions: &Path, build_dir: &Path) -> Result<()> {
     let id = args.day;
-    match args.part.explicit() {
+    let part = args.part.unwrap_or(PartSelector::All);
+    match part.explicit() {
         Some(part) => ensure_part(archive, id, part)?,
         None => ensure_part(archive, id, 1)?,
     }
     let puzzle = load_puzzle(archive, id.year, id.day)?;
-    let mut tests = tests_from_puzzle(&puzzle);
-    tests.retain(|test| args.part.includes(test.part));
+    let solution_dir = solutions
+        .join(id.year.to_string())
+        .join(format!("{:02}", id.day));
+    let mut tests = match aoc::load_examples(&solution_dir) {
+        Ok(tests) if !tests.is_empty() => tests,
+        Ok(_) => tests_from_puzzle(&puzzle),
+        Err(err) => {
+            warning(&format!(
+                "could not read {}/examples ({err:#}); using detected examples",
+                solution_dir.display()
+            ));
+            tests_from_puzzle(&puzzle)
+        }
+    };
+    tests.retain(|test| part.includes(test.part));
     if tests.is_empty() {
         println!(
-            "{} has no detected example tests{}.",
+            "{} has no runnable example tests{}.",
             id,
             if puzzle.is_complete() {
                 ""
@@ -1046,6 +1211,7 @@ fn run_examples(args: &RunArgs, archive: &Path, solutions: &Path, build_dir: &Pa
                 " (Part Two is not in the archive)"
             }
         );
+        println!("hint: `harness init {id} --extract` can pull them from the statement");
         return Ok(());
     }
 
@@ -1054,7 +1220,26 @@ fn run_examples(args: &RunArgs, archive: &Path, solutions: &Path, build_dir: &Pa
     let mut results = Vec::new();
     let mut failures = 0usize;
     for test in &tests {
-        let outcome = runner::execute(&solution, id.year, id.day, test.part, &test.input)?;
+        // One broken case must not hide the rest: record the execution error
+        // as a failed test and keep going.
+        let outcome = match runner::execute(&solution, id.year, id.day, test.part, &test.input) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                failures += 1;
+                results.push((
+                    test,
+                    String::new(),
+                    runner::Outcome {
+                        stdout: String::new(),
+                        stderr: format!("could not run the solution: {err:#}"),
+                        success: false,
+                        elapsed: Duration::ZERO,
+                    },
+                    false,
+                ));
+                continue;
+            }
+        };
         let actual = answer_from_stdout(&outcome.stdout)
             .unwrap_or("")
             .to_string();
@@ -1125,24 +1310,20 @@ fn run_command(args: RunArgs, archive: &Path, solutions: &Path, build_dir: &Path
     }
 
     let id = args.day;
-    match args.part.explicit() {
+    let part = args.part.unwrap_or(PartSelector::One);
+    match part.explicit() {
         Some(part) => ensure_part(archive, id, part)?,
         None => ensure_part(archive, id, 1)?,
     }
-    let puzzle = load_puzzle(archive, id.year, id.day)?;
-    let parts = run_parts(args.part, archive, id, &puzzle)?;
-
     let input_path = match find_input(archive, id) {
         Some(path) => path,
-        None if session_cookie_optional().is_none() => {
-            return Err(usage(format!(
-                "no input for {id} and no AOC_SESSION to fetch it; run `harness input {id} --file <path>`"
-            )));
+        None => {
+            eprintln!("no input for {id}; running the example tests instead");
+            return run_examples(&args, archive, solutions, build_dir);
         }
-        None => bail!(
-            "no puzzle input for {id}; run `harness scrape {id}` with AOC_SESSION or `harness input {id} --file <path>`"
-        ),
     };
+    let puzzle = load_puzzle(archive, id.year, id.day)?;
+    let parts = run_parts(part, archive, id, &puzzle)?;
     let input = fs::read_to_string(&input_path)
         .with_context(|| format!("reading {}", input_path.display()))?;
 
@@ -1151,7 +1332,23 @@ fn run_command(args: RunArgs, archive: &Path, solutions: &Path, build_dir: &Path
     let mut results = Vec::new();
     let mut any_failed = false;
     for part in parts {
-        let outcome = runner::execute(&solution, id.year, id.day, part, &input)?;
+        // Run every selected Part even when an earlier one cannot start.
+        let outcome = match runner::execute(&solution, id.year, id.day, part, &input) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                any_failed = true;
+                results.push(PartRun {
+                    part,
+                    answer: String::new(),
+                    recorded: recorded_answer(archive, &puzzle, part),
+                    matches: None,
+                    success: false,
+                    stderr: format!("could not run the solution: {err:#}"),
+                    millis: 0,
+                });
+                continue;
+            }
+        };
         let answer = answer_from_stdout(&outcome.stdout)
             .unwrap_or("")
             .to_string();
@@ -1293,25 +1490,52 @@ fn recorded_answer(
         .and_then(|answer| answer.clone())
 }
 
-fn recorded_answer_for(archive: &Path, id: TaskId, part: u8) -> Option<String> {
-    let puzzle = load_puzzle(archive, id.year, id.day).ok()?;
-    recorded_answer(archive, &puzzle, part)
-}
-
-fn next_command(args: NextArgs, archive: &Path, solutions: &Path, build_dir: &Path) -> Result<()> {
+fn next_command(args: NextArgs, archive: &Path, solutions: &Path) -> Result<()> {
     if !has_remote_state(archive) {
         warning("no cached site state: cannot tell a Recorded Day from one already Solved");
     }
 
-    let local = ArchiveAoc::new(
-        archive.to_path_buf(),
-        solutions.to_path_buf(),
-        build_dir.to_path_buf(),
-    );
-    let tasks = local.tasks()?;
+    #[derive(serde::Serialize)]
+    struct NextTask {
+        #[serde(flatten)]
+        id: TaskId,
+        address: String,
+        title: String,
+        tests: usize,
+        parts: u8,
+        has_input: bool,
+        recorded: Vec<u8>,
+    }
+
+    let mut tasks = Vec::new();
+    for year in scrape::available_years(archive) {
+        if args.year.is_some_and(|wanted| wanted != year.year) {
+            continue;
+        }
+        for entry in year.days.iter().filter(|entry| entry.scraped) {
+            let id = TaskId::new(year.year, entry.day);
+            let puzzle = load_puzzle(archive, id.year, id.day).ok();
+            tasks.push(NextTask {
+                id,
+                address: id.to_string(),
+                title: entry
+                    .title
+                    .clone()
+                    .or_else(|| puzzle.as_ref().map(|puzzle| puzzle.title.clone()))
+                    .unwrap_or_else(|| format!("Day {}", entry.day)),
+                tests: example_count(archive, solutions, id),
+                parts: puzzle
+                    .as_ref()
+                    .map(|puzzle| puzzle.parts.len() as u8)
+                    .unwrap_or(entry.parts_captured),
+                has_input: has_input(archive, id.year, id.day),
+                recorded: recorded_parts(archive, id),
+            });
+        }
+    }
+
     let next = tasks
         .iter()
-        .filter(|task| args.year.is_none_or(|year| year == task.id.year))
         .filter(|task| task.recorded.len() < task.parts as usize)
         .min_by_key(|task| (!task.has_input, task.id.year, task.id.day));
 
@@ -1329,7 +1553,7 @@ fn next_command(args: NextArgs, archive: &Path, solutions: &Path, build_dir: &Pa
     } else {
         println!(
             "next: {} — {} ({} example test(s), {})",
-            task.id,
+            task.address,
             task.title,
             task.tests,
             if task.has_input {
@@ -1338,7 +1562,7 @@ fn next_command(args: NextArgs, archive: &Path, solutions: &Path, build_dir: &Pa
                 "no input"
             }
         );
-        println!("run: harness solve {}", task.id);
+        println!("start: harness init {}", task.address);
     }
     Ok(())
 }
@@ -1351,410 +1575,83 @@ fn has_remote_state(archive: &Path) -> bool {
     })
 }
 
-fn build_model(args: &SolveArgs) -> Result<OpenAiModel> {
-    let mut model = OpenAiModel::from_env(args.model.as_deref(), args.base_url.as_deref())?
-        .with_timeout(Duration::from_secs(args.timeout));
-    if args.max_tokens > 0 {
-        model = model.with_max_tokens(args.max_tokens);
-    }
-    if !args.quiet {
-        eprintln!(
-            "model {} via {} (timeout {}s, max tokens: {})",
-            model.name(),
-            model.base_url(),
-            args.timeout,
-            if args.max_tokens == 0 {
-                "provider default".to_string()
-            } else {
-                args.max_tokens.to_string()
-            }
-        );
-    }
-    Ok(model)
-}
-
-fn run_agent<A: Aoc, M: Model>(
-    aoc: &A,
-    id: TaskId,
-    args: &SolveArgs,
-    model: &M,
-    submit: bool,
-    emit: &mut dyn FnMut(&AgentEvent),
-) -> Result<SolveReport> {
-    let agent = Agent::new(aoc, model, args.turns);
-    let agent = if args.quiet { agent.quiet() } else { agent };
-    let agent = if submit { agent.with_submit() } else { agent };
-    agent.solve_parts(id, args.part, emit)
-}
-
-fn solve_command(
-    args: SolveArgs,
+fn submit_command(
+    args: SubmitArgs,
     archive: &Path,
     solutions: &Path,
     build_dir: &Path,
 ) -> Result<()> {
-    if args.turns == 0 {
-        return Err(usage("--turns must be at least 1"));
-    }
-    if args.timeout == 0 {
-        return Err(usage("--timeout must be at least 1 second"));
-    }
-
     let id = args.day;
-    let cookie = session_cookie_optional();
-    let replay = args.replay.as_deref();
-    let submit = if args.submit {
-        true
-    } else if args.no_submit {
-        false
-    } else {
-        SUBMIT_BY_DEFAULT
-    } && replay.is_none();
-
-    if submit && cookie.is_none() {
-        return Err(usage(
-            "--submit needs AOC_SESSION; set it in .env, or drop --submit to record only",
-        ));
-    }
-
-    if let Some(value) = &args.wait {
-        wait_for_day(id, parse_duration(value)?)?;
-    }
-
-    // A Day the site has not reached can never be fetched or solved.
-    let mut part1 = part_availability(archive, id, 1);
-    if part1 == PartAvailability::Unreleased {
-        return Err(usage(
-            part1
-                .error(id, 1)
-                .unwrap_or_else(|| "day is not available".into()),
-        ));
-    }
-
-    // A replay run never fetches, so its Day must already be Captured.
-    if replay.is_some() && part1 != PartAvailability::Available {
-        return Err(usage(format!(
-            "{}; a replay run never fetches, so scrape it first",
-            part1
-                .error(id, 1)
-                .unwrap_or_else(|| "day is not available".into())
-        )));
-    }
-
-    if cookie.is_none()
-        && args.part.includes(2)
-        && part_availability(archive, id, 2) != PartAvailability::Available
-    {
-        warning("no AOC_SESSION: Part Two cannot be unsealed; this run stops after Part One");
-    }
+    let cookie = session_cookie_optional()
+        .ok_or_else(|| usage("submit needs AOC_SESSION; set it in .env or the environment"))?;
 
     let remote = RemoteAoc::new(
         archive.to_path_buf(),
-        solutions.to_path_buf(),
-        build_dir.to_path_buf(),
-        cookie.clone(),
+        Some(cookie),
         Duration::from_secs_f64(1.1),
     );
+    remote.ensure_day(id)?;
 
-    if replay.is_none() {
-        remote.ensure_day(id)?;
-        part1 = part_availability(archive, id, 1);
-    }
-
-    if !submit && args.part.explicit() == Some(2) {
-        ensure_part(archive, id, 2)?;
-    }
-    if part1 != PartAvailability::Available {
-        let message = part1
-            .error(id, 1)
-            .unwrap_or_else(|| "day is not available".into());
-        return Err(usage(message));
-    }
-    if find_input(archive, id).is_none() {
-        if cookie.is_none() {
-            return Err(usage(format!(
-                "no input for {id} and no AOC_SESSION to fetch it; run `harness input {id} --file <path>`"
-            )));
-        }
-        return Err(usage(format!(
-            "no input for {id}; run `harness input {id} --file <path>`"
-        )));
-    }
-
-    // A submit-enabled run reads the calendar once before turn one, so the
-    // Open Part reflects a Part solved outside the harness. The site is never
-    // asked again during a tool call.
-    let mut remote_state = remote.state(id)?;
-    if submit {
-        let (state, _) = remote
-            .verify_star(id)
-            .with_context(|| format!("reading the calendar for {id}"))?;
-        remote_state = state;
-
-        // If Part Two is the Open Part and selected but its statement was
-        // never captured, fetch it before the model can work.
-        if args.part.includes(2) && open_part(&remote_state) == Some(2) {
-            let captured = load_puzzle(archive, id.year, id.day)
-                .map(|puzzle| puzzle.parts.iter().any(|part| part.number == 2))
-                .unwrap_or(false);
-            if !captured {
-                remote_state = remote.ensure_day(id)?;
-            }
-        }
-    }
-    let open = if submit {
-        open_part(&remote_state)
-    } else {
-        None
-    };
-
-    // `--part 2` is impossible until the site accepts Part One.
-    if submit && args.part.explicit() == Some(2) && open == Some(1) {
-        return Err(usage("part 2 is sealed; submit part 1 first"));
-    }
-    if submit
-        && let Some(part) = open
-        && args.part.includes(part)
-    {
-        ensure_part(archive, id, part)?;
-    }
-
-    let puzzle = load_puzzle(archive, id.year, id.day)?;
-    let captured: Vec<u8> = puzzle
-        .parts
-        .iter()
-        .map(|part| part.number)
-        .filter(|part| args.part.includes(*part))
-        .collect();
-    let selected: Vec<u8> = (1u8..=2).filter(|part| args.part.includes(*part)).collect();
-
-    let (target_parts, needs_model) = if submit {
-        match open {
-            Some(part) if args.part.includes(part) => (vec![part], true),
-            _ => (selected.clone(), false),
-        }
-    } else {
-        let recorded = recorded_parts(archive, id);
-        let needs_model = captured.iter().any(|part| !recorded.contains(part));
-        (captured, needs_model)
-    };
-
-    let report = if needs_model {
-        let mut emit = |event: &AgentEvent| {
-            if args.events {
-                match serde_json::to_string(event) {
-                    Ok(line) => eprintln!("{line}"),
-                    Err(err) => tracing::warn!(%err, "could not serialize agent event"),
+    let answer = match args.answer {
+        Some(answer) => answer,
+        None => {
+            let input_path = find_input(archive, id).ok_or_else(|| {
+                usage(format!(
+                    "no input for {id}; import it with `harness input {id} --file <path>`"
+                ))
+            })?;
+            let input = fs::read_to_string(&input_path)
+                .with_context(|| format!("reading {}", input_path.display()))?;
+            let solution =
+                runner::discover(solutions, build_dir, id.year, id.day, args.cmd.as_deref())?;
+            let outcome = runner::execute(&solution, id.year, id.day, args.part, &input)?;
+            if !outcome.success {
+                for line in outcome.stderr.trim().lines().take(10) {
+                    eprintln!("  {line}");
                 }
+                bail!("the solution failed; no answer to submit");
             }
-        };
-
-        let local = ArchiveAoc::new(
-            archive.to_path_buf(),
-            solutions.to_path_buf(),
-            build_dir.to_path_buf(),
-        );
-        if let Some(path) = replay {
-            let model = ReplayModel::from_file(path)?;
-            if submit {
-                run_agent(&remote, id, &args, &model, submit, &mut emit)?
-            } else {
-                run_agent(&local, id, &args, &model, submit, &mut emit)?
-            }
-        } else {
-            let model = build_model(&args)?;
-            if submit {
-                run_agent(&remote, id, &args, &model, submit, &mut emit)?
-            } else {
-                run_agent(&local, id, &args, &model, submit, &mut emit)?
-            }
-        }
-    } else {
-        // Nothing left to do: no model turn is needed.
-        let runs = target_parts
-            .iter()
-            .filter_map(|&part| {
-                recorded_answer_for(archive, id, part).map(|answer| RunReport {
-                    part,
-                    answer,
-                    stderr: String::new(),
-                    success: true,
-                    millis: 0,
-                    verdict: Verdict::Unverified,
-                })
-            })
-            .collect();
-        let note = if !submit && args.part.includes(2) && !target_parts.contains(&2) {
-            Some("part 2 is sealed; re-run with --submit".to_string())
-        } else {
-            None
-        };
-        let recorded = recorded_parts(archive, id)
-            .into_iter()
-            .filter(|part| target_parts.contains(part))
-            .collect();
-        SolveReport {
-            id,
-            turns: 0,
-            verified: false,
-            tests: TestReport { cases: Vec::new() },
-            runs,
-            recorded,
-            submissions: Vec::new(),
-            history: Vec::new(),
-            note,
+            answer_from_stdout(&outcome.stdout)
+                .unwrap_or("")
+                .to_string()
         }
     };
 
-    let star = if submit {
-        match remote.verify_star(id) {
-            Ok(state) => Some(state),
-            Err(err) => {
-                warning(&format!(
-                    "could not verify the star on the calendar: {err:#}"
-                ));
-                None
-            }
-        }
-    } else {
-        None
-    };
+    if answer.trim().is_empty() {
+        return Err(usage(
+            "no answer: pass one as an argument or make the solution print it",
+        ));
+    }
 
-    let remote_state = remote.state(id).ok();
-    let solved = star.as_ref().is_some_and(|(_, confirmed)| *confirmed);
-    // Exit 0 with --submit only when the site accepted every selected Part;
-    // the calendar may still lag behind the acceptance.
-    let accepted = submit
-        && selected.iter().all(|part| match part {
-            1 => remote_state
-                .as_ref()
-                .is_some_and(|state| state.part1.solved),
-            2 => remote_state
-                .as_ref()
-                .is_some_and(|state| state.part2.solved),
-            _ => false,
-        });
+    let report = remote.submit(id, args.part, &answer)?;
 
     if args.json {
-        let payload = serde_json::json!({
-            "report": &report,
-            "remote": &remote_state,
-            "star_confirmed": star.as_ref().map(|(_, confirmed)| *confirmed),
-            "accepted": accepted,
-        });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
-        if submit && !accepted {
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
-    let headline = if solved {
-        "solved"
-    } else if accepted {
-        "accepted, star unconfirmed"
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        "recorded"
-    };
-    println!("{headline} {id} in {} turn(s)", report.turns);
+        println!(
+            "part {}: {} — {}",
+            args.part,
+            report.status.as_str(),
+            report.message
+        );
+        if report.part2_unlocked {
+            println!("part 2 is unlocked; run `harness init {id}` to fetch and scaffold it");
+        }
+        if let SubmitStatus::TooSoon {
+            wait_seconds: Some(seconds),
+        } = report.status
+        {
+            println!(
+                "wait {} before trying again",
+                format_duration(Duration::from_secs(seconds))
+            );
+        }
+    }
 
-    if !report.history.is_empty() {
-        println!("turn timings:");
-        for turn in &report.history {
-            println!(
-                "  turn {}: ttft {}, total {}, {:.1} KB, tools {} ({} err), tests {}/{}, {} tok",
-                turn.turn,
-                turn.ttft_ms
-                    .map(format_seconds)
-                    .unwrap_or_else(|| "-".to_string()),
-                format_seconds(turn.duration_ms),
-                turn.reply_bytes as f64 / 1024.0,
-                turn.tool_calls,
-                turn.tool_errors,
-                turn.tests_passed,
-                turn.tests_total,
-                turn.total_tokens
-            );
-        }
-    }
-    if report.turns > 0 {
-        if report.verified {
-            println!(
-                "example tests: {}/{} passed",
-                report.tests.passed(),
-                report.tests.cases.len()
-            );
-        } else {
-            warning("no example tests were available; the answer is unverified");
-        }
-    }
-    for run in &report.runs {
-        println!(
-            "part {}: {} ({} ms, {})",
-            run.part,
-            run.answer,
-            run.millis,
-            match run.verdict {
-                Verdict::Correct => "matches the recorded answer",
-                Verdict::Incorrect => "does NOT match the recorded answer",
-                Verdict::Unverified => "recorded, no known answer",
-            }
-        );
-    }
-    for submission in &report.submissions {
-        println!(
-            "submit part {}: {} — {}",
-            submission.part, submission.status, submission.message
-        );
-    }
-    if !report.recorded.is_empty() {
-        println!(
-            "recorded answer(s): {}",
-            report
-                .recorded
-                .iter()
-                .map(|part| format!("part {part}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    if let Some(note) = &report.note {
-        println!("note: {note}");
-    }
-    if let Some((state, _)) = &star {
-        println!(
-            "remote: {} star(s); part 1 {}; part 2 {}",
-            state.stars,
-            if state.part1.solved {
-                "solved"
-            } else {
-                "unsolved"
-            },
-            if state.part2.solved {
-                "solved"
-            } else if state.part2_unlocked {
-                "unlocked, unsolved"
-            } else {
-                "locked"
-            },
-        );
-    }
-    println!(
-        "code: {}",
-        solutions
-            .join(id.year.to_string())
-            .join(format!("{:02}", id.day))
-            .join("solve.rs")
-            .display()
-    );
-    if submit && !accepted {
+    if report.status != SubmitStatus::Accepted {
         std::process::exit(1);
     }
     Ok(())
-}
-
-fn format_seconds(millis: u64) -> String {
-    format!("{:.1}s", millis as f64 / 1000.0)
 }
 
 fn has_input(archive: &Path, year: u32, day: u32) -> bool {
@@ -1771,6 +1668,20 @@ fn solution_exists(solutions: &Path, year: u32, day: u32) -> bool {
     ["solve", "solve.py", "solve.rs"]
         .iter()
         .any(|name| dir.join(name).is_file())
+}
+
+/// Runnable examples on disk when `init` scaffolded them, otherwise the
+/// archive's heuristic detection.
+fn example_count(archive: &Path, solutions: &Path, id: TaskId) -> usize {
+    let dir = solutions
+        .join(id.year.to_string())
+        .join(format!("{:02}", id.day));
+    match aoc::load_examples(&dir) {
+        Ok(tests) if !tests.is_empty() => tests.len(),
+        _ => load_puzzle(archive, id.year, id.day)
+            .map(|puzzle| tests_from_puzzle(&puzzle).len())
+            .unwrap_or(0),
+    }
 }
 
 fn truncate(text: &str, width: usize) -> String {

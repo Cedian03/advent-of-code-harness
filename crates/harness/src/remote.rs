@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use aoc_archive::client::Fetcher;
 use aoc_archive::html;
 use aoc_archive::remote::{RemoteDayState, SubmissionStatus, calendar_stars, parse_submission};
@@ -11,19 +11,17 @@ use aoc_archive::scrape::{self, ScrapeOptions};
 use tracing::warn;
 
 use crate::aoc::{
-    Aoc, ArchiveAoc, RecordReport, RunReport, Submission, SubmitReport, SubmitStatus, Task, TaskId,
-    TaskSummary, TestReport, Verdict, append_submission, is_rejected, open_part,
-    remove_recorded_answer,
+    Submission, SubmitReport, SubmitStatus, TaskId, Verdict, append_submission, input_path,
+    is_rejected, remove_recorded_answer, write_answer,
 };
 
-/// `Aoc` backed by adventofcode.com, with local evaluation.
+/// Live adventofcode.com access on top of the local archive.
 ///
-/// The archive is still the source of statements, inputs, and solution files;
-/// the remote side contributes live part/star state and, when `submit` is set,
+/// The archive stays the source of statements, inputs, and solution files; the
+/// remote side contributes live part/star state and, when a Session is present,
 /// accepts answers. A missing Session only removes personal fetching and
-/// submission; public fetching and local solving still work.
+/// submission; public fetching and local work still function.
 pub struct RemoteAoc {
-    inner: ArchiveAoc,
     archive: PathBuf,
     cookie: Option<String>,
     delay: Duration,
@@ -31,16 +29,9 @@ pub struct RemoteAoc {
 }
 
 impl RemoteAoc {
-    pub fn new(
-        archive: PathBuf,
-        solutions: PathBuf,
-        build_dir: PathBuf,
-        cookie: Option<String>,
-        delay: Duration,
-    ) -> Self {
+    pub fn new(archive: PathBuf, cookie: Option<String>, delay: Duration) -> Self {
         let fetcher = Fetcher::new(archive.clone(), cookie.clone(), delay, false);
         Self {
-            inner: ArchiveAoc::new(archive.clone(), solutions, build_dir),
             archive,
             cookie,
             delay,
@@ -71,7 +62,7 @@ impl RemoteAoc {
     pub fn ensure_day(&self, id: TaskId) -> Result<RemoteDayState> {
         if let Ok(puzzle) = scrape::load_puzzle(&self.archive, id.year, id.day) {
             let complete = puzzle.parts.iter().any(|part| part.number == 2);
-            let has_input = crate::aoc::input_path(&self.archive, id).is_file();
+            let has_input = input_path(&self.archive, id).is_file();
             if self.cookie.is_none() || (complete && has_input) {
                 return self.state(id);
             }
@@ -149,12 +140,13 @@ impl RemoteAoc {
         Ok(state)
     }
 
-    fn submit_remote(&self, id: TaskId, part: u8, answer: &str) -> Result<SubmitReport> {
+    /// Post one Answer to adventofcode.com and log the outcome.
+    pub fn submit(&self, id: TaskId, part: u8, answer: &str) -> Result<SubmitReport> {
         if !(1..=2).contains(&part) {
             bail!("part must be 1 or 2");
         }
         if self.cookie.is_none() {
-            bail!("--submit needs AOC_SESSION; set it in .env, or drop --submit to record only");
+            bail!("submission needs AOC_SESSION; set it in .env or the environment");
         }
 
         let answer = answer.trim();
@@ -162,8 +154,8 @@ impl RemoteAoc {
             bail!("answer is empty");
         }
 
-        // A refused Answer is never posted again; the tool layer checks this
-        // too, but the client keeps the guarantee even if called directly.
+        // A refused Answer is never posted again; the CLI checks this too, but
+        // the client keeps the guarantee even if called directly.
         if is_rejected(&self.archive, id, part, answer) {
             let part2_unlocked = self
                 .state(id)
@@ -253,7 +245,7 @@ impl RemoteAoc {
                 state.stars = u8::from(state.part1.solved) + u8::from(state.part2.solved);
                 state.save(&self.archive)?;
 
-                if let Err(err) = self.inner.record(id, part, answer) {
+                if let Err(err) = write_answer(&self.archive, id, part, answer) {
                     warn!(%err, "submitted to AoC but could not record the answer locally");
                 }
 
@@ -312,61 +304,10 @@ impl RemoteAoc {
     }
 }
 
-impl Aoc for RemoteAoc {
-    fn workspace(&self, id: TaskId) -> Result<PathBuf> {
-        self.inner.workspace(id)
-    }
-
-    fn tasks(&self) -> Result<Vec<TaskSummary>> {
-        self.inner.tasks()
-    }
-
-    fn load(&self, id: TaskId) -> Result<Task> {
-        self.inner.load(id)
-    }
-
-    fn evaluate(&self, id: TaskId, source: &str) -> Result<TestReport> {
-        self.inner.evaluate(id, source)
-    }
-
-    fn run(&self, id: TaskId, part: u8, source: &str) -> Result<RunReport> {
-        self.inner.run(id, part, source)
-    }
-
-    fn record(&self, id: TaskId, part: u8, answer: &str) -> Result<RecordReport> {
-        self.inner.record(id, part, answer)
-    }
-
-    fn open_part(&self, id: TaskId) -> Result<Option<u8>> {
-        Ok(open_part(&self.state(id)?))
-    }
-
-    fn submit(&self, id: TaskId, part: u8, answer: &str) -> Result<SubmitReport> {
-        self.submit_remote(id, part, answer)
-    }
-
-    fn verdict(&self, id: TaskId, part: u8, answer: &str) -> Verdict {
-        self.inner.verdict(id, part, answer)
-    }
-
-    fn is_rejected(&self, id: TaskId, part: u8, answer: &str) -> bool {
-        is_rejected(&self.archive, id, part, answer)
-    }
-
-    fn submissions(&self, id: TaskId) -> Vec<Submission> {
-        crate::aoc::read_submissions(&self.archive, id)
-    }
-}
-
 pub fn session_cookie_optional() -> Option<String> {
     std::env::var("AOC_SESSION")
         .ok()
         .filter(|value| !value.trim().is_empty())
-}
-
-pub fn session_cookie() -> Result<String> {
-    session_cookie_optional()
-        .context("remote commands require AOC_SESSION (your adventofcode.com session cookie)")
 }
 
 #[cfg(test)]
@@ -400,8 +341,6 @@ mod tests {
 
         let remote = RemoteAoc::new(
             dir.clone(),
-            dir.join("solutions"),
-            dir.join("target"),
             Some("cookie".to_string()),
             Duration::from_millis(0),
         );

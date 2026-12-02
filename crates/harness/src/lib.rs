@@ -1,13 +1,12 @@
-//! Advent of Code solving harness.
+//! Advent of Code support harness.
 //!
-//! [`aoc::Aoc`] is the interface the solving loop depends on, [`model::Model`]
-//! is the LLM seam, and [`agent::Agent`] drives one through the other.
+//! Fetches a Day, scaffolds a solution, and runs it against the examples and
+//! your personal input. There is no model loop: the harness assists a human
+//! solving the puzzle.
 
 pub mod address;
-pub mod agent;
 pub mod aoc;
-pub mod model;
+pub mod extract;
 pub mod part;
 pub mod remote;
 pub mod runner;
-pub mod tools;

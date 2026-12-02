@@ -1,12 +1,11 @@
 [package]
 name = "harness"
-description = "Advent of Code solving harness"
+description = "Advent of Code support harness"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
 aoc-archive = { path = "../aoc-archive" }
-llm-http = { path = "../llm-http" }
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true

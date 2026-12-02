@@ -215,21 +215,6 @@ fn render_puzzle_md(puzzle: &Puzzle) -> String {
         md.push_str(&format!("## Part {name}\n\n"));
         md.push_str(&strip_leading_heading(&part.markdown));
         md.push_str("\n\n");
-
-        if part.examples.iter().any(|e| e.expected.is_some()) {
-            md.push_str("### Example tests (auto-detected)\n\n");
-            let mut shown = 0;
-            for example in &part.examples {
-                let Some(expected) = &example.expected else {
-                    continue;
-                };
-                shown += 1;
-                md.push_str(&format!(
-                    "**Example {shown}**\n\nInput:\n\n```\n{}\n```\n\nExpected output: `{expected}`\n\n",
-                    example.input
-                ));
-            }
-        }
     }
 
     if !puzzle.is_complete() {
