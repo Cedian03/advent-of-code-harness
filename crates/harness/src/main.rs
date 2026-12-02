@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use aoc_archive::client::Fetcher;
 use aoc_archive::remote::{RemoteDayState, calendar_stars};
 use aoc_archive::scrape::{self, ScrapeOptions, load_puzzle};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
@@ -132,6 +132,10 @@ struct InitArgs {
     #[arg(value_parser = address::parse_day)]
     day: TaskId,
 
+    /// Language of the scaffolded solution.
+    #[arg(long, value_enum, default_value = "rust")]
+    lang: Lang,
+
     /// Import a puzzle input instead of fetching it (never committed).
     #[arg(long)]
     input: Option<PathBuf>,
@@ -161,7 +165,7 @@ struct InitArgs {
     #[arg(long, default_value = "opencode")]
     opencode: PathBuf,
 
-    /// Overwrite generated files (solve.rs and examples/).
+    /// Overwrite the solution template and examples/.
     #[arg(long)]
     force: bool,
 
@@ -236,6 +240,21 @@ struct RunArgs {
 
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Lang {
+    Rust,
+    Python,
+}
+
+impl Lang {
+    fn template(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Rust => ("solve.rs", RUST_TEMPLATE),
+            Self::Python => ("solve.py", PYTHON_TEMPLATE),
+        }
+    }
 }
 
 /// A usage or precondition error: the invocation is impossible, so exit 2.
@@ -910,11 +929,16 @@ fn init_command(args: InitArgs, archive: &Path, solutions: &Path) -> Result<()> 
     let existed = ["solve", "solve.py", "solve.rs"]
         .iter()
         .any(|name| dir.join(name).is_file());
-    let source = dir.join("solve.rs");
+    let (source_name, template) = args.lang.template();
+    let source = dir.join(source_name);
     let created = args.force || !existed;
     if created {
-        fs::write(&source, RUST_TEMPLATE)
-            .with_context(|| format!("writing {}", source.display()))?;
+        fs::write(&source, template).with_context(|| format!("writing {}", source.display()))?;
+        if let Some(other) = higher_priority_solution(&dir, source_name) {
+            warning(&format!(
+                "{other} also exists and takes precedence over {source_name}"
+            ));
+        }
     }
 
     let heuristic = puzzle.as_ref().map(tests_from_puzzle).unwrap_or_default();
@@ -1670,6 +1694,16 @@ fn solution_exists(solutions: &Path, year: u32, day: u32) -> bool {
         .any(|name| dir.join(name).is_file())
 }
 
+/// The runner tries `solve`, then `solve.py`, then `solve.rs`.
+fn higher_priority_solution(dir: &Path, chosen: &str) -> Option<&'static str> {
+    let order = ["solve", "solve.py", "solve.rs"];
+    let rank = order.iter().position(|name| *name == chosen)?;
+    order[..rank]
+        .iter()
+        .copied()
+        .find(|name| dir.join(name).is_file())
+}
+
 /// Runnable examples on disk when `init` scaffolded them, otherwise the
 /// archive's heuristic detection.
 fn example_count(archive: &Path, solutions: &Path, id: TaskId) -> usize {
@@ -1730,4 +1764,28 @@ fn main() {
     };
     println!("{answer}");
 }
+"#;
+
+const PYTHON_TEMPLATE: &str = r#"#!/usr/bin/env python3
+import os
+import sys
+
+
+def part1(data: str) -> str:
+    raise NotImplementedError
+
+
+def part2(data: str) -> str:
+    raise NotImplementedError
+
+
+def main() -> None:
+    part = int(os.environ.get("AOC_PART", "1"))
+    data = sys.stdin.read()
+    answer = part1(data) if part == 1 else part2(data)
+    print(answer)
+
+
+if __name__ == "__main__":
+    main()
 "#;

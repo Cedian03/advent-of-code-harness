@@ -122,6 +122,7 @@ Useful flags:
 harness init 2025/1 --no-fetch        # scaffold from the cache, no network
 harness init 2025/1 --refresh         # refetch the statement
 harness init 2025/1 --input ~/aoc-inputs/2025-01.txt
+harness init 2025/1 --lang python     # scaffold solve.py instead of solve.rs
 harness init 2025/1 --extract         # force a fresh extraction (ignore cache)
 harness init 2025/1 --no-extract      # heuristic only, never call OpenCode
 harness init 2025/1 --force           # overwrite solve.rs / examples/
@@ -194,18 +195,23 @@ A solution lives in `solutions/<year>/<day>/` and is one of:
 - `solve.py` — run with `python3`;
 - `solve.rs` — compiled with `rustc -O` into `target/aoc/` when it changes.
 
+`init` scaffolds Rust by default; use `--lang python` for a Python template:
+
+```sh
+harness init 2025/1                 # creates solve.rs
+harness init 2025/1 --lang python   # creates solve.py
+```
+
+Python needs no build step: the harness runs `python3 solve.py` on every case.
+Discovery order is `solve`, then `solve.py`, then `solve.rs`; `--cmd` overrides
+all three for any other language or setup.
+
 The program receives the puzzle input on **stdin**, writes the answer on
 **stdout**, and reads the part number (`1` or `2`) from the `AOC_PART`
 environment variable. `AOC_YEAR` and `AOC_DAY` are set too.
 
 Only the last non-empty line of stdout is treated as the answer; send logging
 and diagnostics to stderr.
-
-A different language can be used with a manual command:
-
-```sh
-harness run 2024/1 --examples --cmd 'python3 mysolver.py'
-```
 
 ## Example tests
 
