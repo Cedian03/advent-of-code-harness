@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use aoc_archive::client::Fetcher;
-use aoc_archive::remote::{RemoteDayState, calendar_stars};
-use aoc_archive::scrape::{self, ScrapeOptions, load_puzzle};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use harness::client::Fetcher;
+use harness::scrape::{self, ScrapeOptions, load_puzzle};
+use harness::site::{RemoteDayState, calendar_stars};
 
 #[derive(Parser)]
 #[command(
@@ -37,7 +37,7 @@ struct Cli {
     #[arg(long, global = true, default_value = "target/aoc")]
     build_dir: PathBuf,
 
-    /// Log filter, e.g. "debug" or "harness=debug,aoc_archive=trace".
+    /// Log filter, e.g. "debug" or "harness=debug".
     /// Also reads HARNESS_LOG, then RUST_LOG. Default: warn.
     #[arg(long, global = true)]
     log_level: Option<String>,
@@ -1474,7 +1474,7 @@ fn run_parts(
     selector: PartSelector,
     archive: &Path,
     id: TaskId,
-    puzzle: &aoc_archive::model::Puzzle,
+    puzzle: &harness::model::Puzzle,
 ) -> Result<Vec<u8>> {
     match selector.explicit() {
         Some(part) => {
@@ -1496,11 +1496,7 @@ fn run_parts(
     }
 }
 
-fn recorded_answer(
-    archive: &Path,
-    puzzle: &aoc_archive::model::Puzzle,
-    part: u8,
-) -> Option<String> {
+fn recorded_answer(archive: &Path, puzzle: &harness::model::Puzzle, part: u8) -> Option<String> {
     let path = scrape::puzzle_dir(archive, puzzle.year, puzzle.day).join("answers.json");
     if let Ok(text) = fs::read_to_string(path)
         && let Ok(answers) = serde_json::from_str::<BTreeMap<String, String>>(&text)

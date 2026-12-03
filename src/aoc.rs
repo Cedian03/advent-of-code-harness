@@ -5,10 +5,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::model::Puzzle;
+use crate::scrape;
+use crate::site::RemoteDayState;
 use anyhow::{Context, Result};
-use aoc_archive::model::Puzzle;
-use aoc_archive::remote::RemoteDayState;
-use aoc_archive::scrape;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn part_availability_distinguishes_unreleased_sealed_and_missing() {
-        use aoc_archive::model::Part;
+        use crate::model::Part;
 
         let dir = std::env::temp_dir().join(format!("harness-parts-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
+use crate::client::Fetcher;
+use crate::html;
+use crate::scrape::{self, ScrapeOptions};
+use crate::site::{RemoteDayState, SubmissionStatus, calendar_stars, parse_submission};
 use anyhow::{Result, bail};
-use aoc_archive::client::Fetcher;
-use aoc_archive::html;
-use aoc_archive::remote::{RemoteDayState, SubmissionStatus, calendar_stars, parse_submission};
-use aoc_archive::scrape::{self, ScrapeOptions};
 use tracing::warn;
 
 use crate::aoc::{
@@ -313,7 +313,7 @@ pub fn session_cookie_optional() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aoc_archive::remote::RemotePartState;
+    use crate::site::RemotePartState;
     use std::fs;
     use std::path::PathBuf;
 

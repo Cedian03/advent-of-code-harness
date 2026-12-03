@@ -6,7 +6,12 @@
 
 pub mod address;
 pub mod aoc;
+pub mod client;
 pub mod extract;
+pub mod html;
+pub mod model;
 pub mod part;
 pub mod remote;
 pub mod runner;
+pub mod scrape;
+pub mod site;

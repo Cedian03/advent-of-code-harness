@@ -9,8 +9,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::scrape;
 use anyhow::{Context, Result, bail};
-use aoc_archive::scrape;
 use serde::{Deserialize, Serialize};
 
 use crate::aoc::{TaskId, TestCase};
