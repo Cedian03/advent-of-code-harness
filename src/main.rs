@@ -52,6 +52,10 @@ struct InitArgs {
     /// Replace solve.py and the generated example cases
     #[arg(long)]
     force: bool,
+
+    /// Re-extract the generated example cases, leaving solve.py untouched
+    #[arg(long)]
+    refresh_examples: bool,
 }
 
 /// The OpenCode default can be a tool-call-only model, which never returns
@@ -187,11 +191,12 @@ fn init_command(args: InitArgs) -> Result<()> {
         .filter(|part| !examples_dir.join(format!("part{part}")).is_dir())
         .collect();
 
-    if args.force || !missing.is_empty() {
+    if args.force || args.refresh_examples || !missing.is_empty() {
         let statement_path = archive::puzzle_dir(archive, day).join("puzzle.md");
         let statement = fs::read_to_string(&statement_path).unwrap_or_default();
-        if let Some(tests) = extract_examples(day, &statement, &statement_path, args.force) {
-            let written = write_examples(&dir, &parts, &tests, args.force, &missing)?;
+        let replace = args.force || args.refresh_examples;
+        if let Some(tests) = extract_examples(day, &statement, &statement_path, replace) {
+            let written = write_examples(&dir, &parts, &tests, replace, &missing)?;
             println!("examples: {written} case(s) in {}", examples_dir.display());
         } else {
             println!("examples: extraction unavailable; existing cases left as-is");
@@ -222,12 +227,12 @@ fn extract_examples(
     day: Day,
     statement: &str,
     statement_path: &Path,
-    force: bool,
+    refresh: bool,
 ) -> Option<Vec<TestCase>> {
     if statement.trim().is_empty() {
         return None;
     }
-    if !force && let Some(cached) = extract::cached_examples(Path::new(ARCHIVE), day, statement) {
+    if !refresh && let Some(cached) = extract::cached_examples(Path::new(ARCHIVE), day, statement) {
         println!("using cached examples");
         return Some(cached);
     }
@@ -253,23 +258,24 @@ fn extract_examples(
 }
 
 /// Materialize Examples into `examples/part<N>/<NN>/`. An existing Part
-/// directory is never rewritten; `--force` replaces the whole tree. Parts that
-/// extraction found nothing for still get an empty directory, so a settled Part
-/// is not extracted again.
+/// directory is never rewritten unless `replace` is set. `--force` and
+/// `--refresh-examples` replace the whole tree; Parts that extraction found
+/// nothing for still get an empty directory, so a settled Part is not extracted
+/// again.
 fn write_examples(
     dir: &Path,
     parts: &[u8],
     tests: &[TestCase],
-    force: bool,
+    replace: bool,
     missing: &[u8],
 ) -> Result<usize> {
     let examples = dir.join("examples");
-    if force && examples.exists() {
+    if replace && examples.exists() {
         fs::remove_dir_all(&examples)
             .with_context(|| format!("replacing {}", examples.display()))?;
     }
 
-    let targets: Vec<u8> = if force {
+    let targets: Vec<u8> = if replace {
         parts.to_vec()
     } else {
         missing.to_vec()

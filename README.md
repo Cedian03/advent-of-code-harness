@@ -49,7 +49,7 @@ Spans are not addresses. This tool works one Day at a time.
 
 | Command | Purpose | Arguments |
 | --- | --- | --- |
-| `init <day>` | Fetch the Puzzle, Examples, Input, and scaffold `solve.py` | `--refresh`, `--input FILE`, `--force` |
+| `init <day>` | Fetch the Puzzle, Examples, Input, and scaffold `solve.py` | `--refresh`, `--refresh-examples`, `--input FILE`, `--force` |
 | `run <day>[-<part>]` | Run the Examples and the real Input | `--cmd CMD` |
 | `submit <day>-<part>` | Post one Answer | optional `ANSWER`, `--cmd CMD` |
 
@@ -71,6 +71,9 @@ when a Part has no case directory, and writes `solve.py` only when absent.
   including the trailing newline.
 - **`--force`** replaces `solve.py` and the generated `examples/` tree,
   bypassing the extraction cache.
+- **`--refresh-examples`** replaces only the generated `examples/` tree,
+  bypassing the cache. Use it to recover from a partial or wrong extraction
+  without touching `solve.py`.
 - A Day that has not unlocked is refused.
 
 `init` prints where the Puzzle, Examples, and Input landed.
@@ -162,7 +165,11 @@ add cases there; `run` reads that directory.
   statement.
 - An existing `examples/part<N>/` directory is never rewritten. A new Part gets
   its own directory; an existing one is left byte-for-byte.
-- `--force` discards the Examples and asks OpenCode again.
+- `--refresh-examples` discards the Examples and asks OpenCode again, leaving
+  `solve.py` alone; `--force` also replaces `solve.py`.
+- Extraction runs in an empty temporary directory, and a case whose input does
+  not appear in the statement is dropped, so the model cannot import another
+  Day's Examples by browsing the archive.
 - If OpenCode is missing or returns nothing usable, `init` warns and continues.
   `run` still works on the real Input, and you can add cases by hand.
 

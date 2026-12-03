@@ -61,14 +61,20 @@ pub fn examples_with_opencode(
     statement: &Path,
     model: Option<&str>,
 ) -> Result<Vec<TestCase>> {
-    // OpenCode runs in the caller's working directory; an absolute path keeps
-    // the attachment valid regardless of how the archive path was written.
+    // The attachment must stay valid no matter where OpenCode runs.
     let statement = statement
         .canonicalize()
         .unwrap_or_else(|_| statement.to_path_buf());
+    let statement_text = fs::read_to_string(&statement)
+        .with_context(|| format!("reading {}", statement.display()))?;
+
+    // Run in an empty directory: a model that ignores "do not use tools" then
+    // cannot wander the archive and import another Day's examples.
+    let scratch = ScratchDir::create()?;
 
     let mut command = Command::new(opencode);
     command
+        .current_dir(scratch.path())
         .arg("run")
         .arg("--format")
         .arg("json")
@@ -101,7 +107,70 @@ pub fn examples_with_opencode(
         bail!("opencode returned no text (output: {})", tail(&stdout));
     }
 
-    parse_examples(&reply)
+    let (tests, dropped) = retain_from_statement(&statement_text, parse_examples(&reply)?);
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            "discarded extracted example(s) whose input is not in the statement"
+        );
+    }
+    Ok(tests)
+}
+
+/// Keep only Examples whose input appears in the statement. Extraction can
+/// otherwise pick up a cached case from another Day.
+fn retain_from_statement(statement: &str, tests: Vec<TestCase>) -> (Vec<TestCase>, usize) {
+    let statement = normalized(statement);
+    let mut kept = Vec::new();
+    let mut dropped = 0;
+    for test in tests {
+        let input = normalized(&test.input);
+        if input.is_empty() || !statement.contains(&input) {
+            dropped += 1;
+            continue;
+        }
+        kept.push(test);
+    }
+    (kept, dropped)
+}
+
+/// Compare statement and input modulo line-ending and trailing-space noise.
+fn normalized(text: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(line.trim_end());
+    }
+    out.trim().to_string()
+}
+
+/// A private directory for one extraction run, removed on drop.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn create() -> Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let path =
+            std::env::temp_dir().join(format!("harness-extract-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&path)
+            .with_context(|| format!("creating scratch directory {}", path.display()))?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// OpenCode's `--format json` is JSON Lines: keep the assistant's text parts.
@@ -179,11 +248,15 @@ fn source_hash(text: &str) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// Reuse a previous extraction unless the statement changed.
+/// Reuse a previous extraction unless the statement changed. Foreign cases are
+/// dropped so a cache written from a bad extraction cannot resurface.
 pub fn cached_examples(archive: &Path, day: Day, statement: &str) -> Option<Vec<TestCase>> {
     let text = fs::read_to_string(cache_path(archive, day)).ok()?;
     let cache: CachedExamples = serde_json::from_str(&text).ok()?;
-    (cache.source_hash == source_hash(statement)).then_some(cache.examples)
+    if cache.source_hash != source_hash(statement) {
+        return None;
+    }
+    Some(retain_from_statement(statement, cache.examples).0)
 }
 
 pub fn cache_examples(
@@ -257,5 +330,26 @@ mod tests {
         let tests = parse_examples(reply).unwrap();
         assert_eq!(tests.len(), 1);
         assert_eq!(tests[0].expected, "ok");
+    }
+
+    #[test]
+    fn keeps_only_examples_whose_input_is_in_the_statement() {
+        let statement = "For example:\n```\n#..#\n.##.\n##..\n#..#\n```\ncontains 2 squares.";
+        let tests = vec![
+            TestCase {
+                part: 1,
+                input: "#..#\r\n.##. \r\n##..\r\n#..#".to_string(),
+                expected: "2".to_string(),
+            },
+            TestCase {
+                part: 2,
+                input: "11-22,95-115".to_string(),
+                expected: "4174379265".to_string(),
+            },
+        ];
+        let (kept, dropped) = retain_from_statement(statement, tests);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].part, 1);
     }
 }
