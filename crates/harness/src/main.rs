@@ -133,7 +133,7 @@ struct InitArgs {
     day: TaskId,
 
     /// Language of the scaffolded solution.
-    #[arg(long, value_enum, default_value = "rust")]
+    #[arg(long, value_enum, default_value = "python")]
     lang: Lang,
 
     /// Import a puzzle input instead of fetching it (never committed).

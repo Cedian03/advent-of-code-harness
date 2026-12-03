@@ -56,7 +56,7 @@ That creates:
 
 ```
 solutions/2025/01/
-├── solve.rs       # empty part1/part2 skeleton
+├── solve.py       # empty part1/part2 skeleton
 └── examples/
     └── part1/
         └── 01/
@@ -64,7 +64,7 @@ solutions/2025/01/
             └── expected.txt
 ```
 
-Edit `solve.rs`, then iterate:
+Edit `solve.py`, then iterate:
 
 ```sh
 harness run 2025/1 --examples   # every example case
@@ -109,9 +109,10 @@ PowerShell has no brace expansion, so write the span out there.
 3. extracts examples with OpenCode, reusing a cached result when the statement
    has not changed;
 4. fetches the input and Part Two when `AOC_SESSION` is set;
-5. writes `solve.rs` and `examples/` if they do not exist.
+5. writes `solve.py` (or `solve.rs` with `--lang rust`) and `examples/` if
+   they do not exist.
 
-An existing `solve.rs` is left alone; pass `--force` to replace it. Generated
+An existing solution file is left alone; pass `--force` to replace it. Generated
 example directories carry a `.generated` marker and are refreshed on each
 `init`; a hand-written `examples/` directory is preserved unless you pass
 `--force`.
@@ -122,10 +123,10 @@ Useful flags:
 harness init 2025/1 --no-fetch        # scaffold from the cache, no network
 harness init 2025/1 --refresh         # refetch the statement
 harness init 2025/1 --input ~/aoc-inputs/2025-01.txt
-harness init 2025/1 --lang python     # scaffold solve.py instead of solve.rs
+harness init 2025/1 --lang rust       # scaffold solve.rs instead of solve.py
 harness init 2025/1 --extract         # force a fresh extraction (ignore cache)
 harness init 2025/1 --no-extract      # heuristic only, never call OpenCode
-harness init 2025/1 --force           # overwrite solve.rs / examples/
+harness init 2025/1 --force           # overwrite the template / examples/
 ```
 
 If the input cannot be fetched (no session), the scaffold still works for the
@@ -195,16 +196,17 @@ A solution lives in `solutions/<year>/<day>/` and is one of:
 - `solve.py` — run with `python3`;
 - `solve.rs` — compiled with `rustc -O` into `target/aoc/` when it changes.
 
-`init` scaffolds Rust by default; use `--lang python` for a Python template:
+`init` scaffolds Python by default; use `--lang rust` for a Rust template:
 
 ```sh
-harness init 2025/1                 # creates solve.rs
-harness init 2025/1 --lang python   # creates solve.py
+harness init 2025/1                 # creates solve.py
+harness init 2025/1 --lang rust     # creates solve.rs
 ```
 
 Python needs no build step: the harness runs `python3 solve.py` on every case.
-Discovery order is `solve`, then `solve.py`, then `solve.rs`; `--cmd` overrides
-all three for any other language or setup.
+Rust is compiled with `rustc -O` on demand. Discovery order is `solve`, then
+`solve.py`, then `solve.rs`; `--cmd` overrides all three for any other language
+or setup.
 
 The program receives the puzzle input on **stdin**, writes the answer on
 **stdout**, and reads the part number (`1` or `2`) from the `AOC_PART`
@@ -314,7 +316,7 @@ Most commands accept `--json` for scripting.
 Working end to end:
 
 - `init` in one step: fetch + scaffold + materialize examples
-- manual loop: `init` → edit `solve.rs` → `harness run` → `submit`
+- manual loop: `init` → edit `solve.py` → `harness run` → `submit`
 - example tests with expected outputs, via cached OpenCode extraction with a
   local heuristic fallback (no harness-side model auth)
 - personal inputs fetched with a session or imported manually
