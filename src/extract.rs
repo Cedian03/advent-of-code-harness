@@ -1,19 +1,19 @@
-//! Extract example tests from a statement with the `opencode` CLI.
+//! Extract Example tests from a statement with the `opencode` CLI.
 //!
 //! The harness does not hold model credentials. It asks a locally installed
 //! and configured OpenCode to read the captured statement and return a JSON
-//! array of examples, then validates and returns them.
+//! array of Examples, then validates and caches them.
 
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::scrape;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::aoc::{TaskId, TestCase};
+use crate::aoc::{Day, TestCase};
+use crate::archive;
 
 const PROMPT: &str = r#"You extract worked examples from an Advent of Code statement.
 
@@ -54,7 +54,7 @@ struct Extracted {
     expected: String,
 }
 
-/// Ask the OpenCode CLI for examples. `opencode` is the executable name or
+/// Ask the OpenCode CLI for Examples. `opencode` is the executable name or
 /// path; `statement` is the captured `puzzle.md`.
 pub fn examples_with_opencode(
     opencode: &Path,
@@ -168,8 +168,8 @@ struct CachedExamples {
     examples: Vec<TestCase>,
 }
 
-fn cache_path(archive: &Path, id: TaskId) -> PathBuf {
-    scrape::puzzle_dir(archive, id.year, id.day).join("examples.llm.json")
+fn cache_path(archive: &Path, day: Day) -> PathBuf {
+    archive::puzzle_dir(archive, day).join("examples.json")
 }
 
 /// Stable within this toolchain; the cache is local and disposable.
@@ -180,19 +180,19 @@ fn source_hash(text: &str) -> String {
 }
 
 /// Reuse a previous extraction unless the statement changed.
-pub fn cached_examples(archive: &Path, id: TaskId, statement: &str) -> Option<Vec<TestCase>> {
-    let text = fs::read_to_string(cache_path(archive, id)).ok()?;
+pub fn cached_examples(archive: &Path, day: Day, statement: &str) -> Option<Vec<TestCase>> {
+    let text = fs::read_to_string(cache_path(archive, day)).ok()?;
     let cache: CachedExamples = serde_json::from_str(&text).ok()?;
     (cache.source_hash == source_hash(statement)).then_some(cache.examples)
 }
 
 pub fn cache_examples(
     archive: &Path,
-    id: TaskId,
+    day: Day,
     statement: &str,
     examples: &[TestCase],
 ) -> Result<()> {
-    let path = cache_path(archive, id);
+    let path = cache_path(archive, day);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }

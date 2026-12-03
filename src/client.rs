@@ -1,5 +1,3 @@
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -7,23 +5,22 @@ use anyhow::{Context, Result, bail};
 use tracing::{debug, warn};
 
 const BASE_URL: &str = "https://adventofcode.com";
-const USER_AGENT: &str = "harness/0.1 (personal Advent of Code archive; one request per second)";
+const USER_AGENT: &str = "harness/0.1 (personal Advent of Code helper; one request per second)";
+const REQUEST_DELAY: Duration = Duration::from_millis(1_100);
 
-/// HTTP client for adventofcode.com with an on-disk raw cache.
+/// HTTP client for adventofcode.com.
 ///
-/// The cache makes scrapes resumable and keeps repeat runs off AoC's servers.
-/// Everything it writes lives under the gitignored data directory.
+/// It stores nothing: the archive keeps the parsed Day, and `init` only calls
+/// this when it actually needs to fetch. Requests are throttled to one per
+/// second, as AoC asks.
 pub struct Fetcher {
     agent: ureq::Agent,
     cookie: Option<String>,
-    delay: Duration,
     last_request: Option<Instant>,
-    cache_dir: PathBuf,
-    refresh: bool,
 }
 
 impl Fetcher {
-    pub fn new(cache_dir: PathBuf, cookie: Option<String>, delay: Duration, refresh: bool) -> Self {
+    pub fn new(cookie: Option<String>) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             .build()
@@ -32,67 +29,24 @@ impl Fetcher {
         Self {
             agent,
             cookie: normalize_cookie(cookie),
-            delay,
             last_request: None,
-            cache_dir,
-            refresh,
         }
     }
 
-    pub fn authenticated(&self) -> bool {
-        self.cookie.is_some()
-    }
-
-    pub fn calendar(&mut self, year: u32) -> Result<String> {
-        let path = self
-            .cache_dir
-            .join("raw")
-            .join(year.to_string())
-            .join("calendar.html");
-        // A live event adds a day each night, so calendars expire quickly.
-        self.get_cached_with_ttl(
-            &format!("{BASE_URL}/{year}"),
-            &path,
-            Some(Duration::from_secs(3600)),
-            false,
-        )
-    }
-
-    pub fn calendar_fresh(&mut self, year: u32) -> Result<String> {
-        let path = self
-            .cache_dir
-            .join("raw")
-            .join(year.to_string())
-            .join("calendar.html");
-        self.get_cached_with_ttl(
-            &format!("{BASE_URL}/{year}"),
-            &path,
-            Some(Duration::from_secs(3600)),
-            true,
-        )
-    }
-
     pub fn day(&mut self, year: u32, day: u32) -> Result<String> {
-        let path = self
-            .cache_dir
-            .join("raw")
-            .join(year.to_string())
-            .join(format!("day-{day:02}.html"));
-        self.get_cached(&format!("{BASE_URL}/{year}/day/{day}"), &path)
+        self.get(&format!("{BASE_URL}/{year}/day/{day}"))
     }
 
-    /// Fetch a day page even if a copy is cached. Used when a session is added
-    /// after the initial public scrape: the cached page has no Part Two.
-    pub fn day_fresh(&mut self, year: u32, day: u32) -> Result<String> {
-        let path = self
-            .cache_dir
-            .join("raw")
-            .join(year.to_string())
-            .join(format!("day-{day:02}.html"));
-        self.get_cached_with_ttl(&format!("{BASE_URL}/{year}/day/{day}"), &path, None, true)
+    /// Puzzle inputs are personal, so this only works with a session cookie.
+    pub fn input(&mut self, year: u32, day: u32) -> Result<Option<String>> {
+        if self.cookie.is_none() {
+            return Ok(None);
+        }
+        self.get(&format!("{BASE_URL}/{year}/day/{day}/input"))
+            .map(Some)
     }
 
-    /// Submit an answer for a part. Only works with a session cookie.
+    /// Submit an answer for a Part. Only works with a session cookie.
     pub fn submit_answer(
         &mut self,
         year: u32,
@@ -133,63 +87,6 @@ impl Fetcher {
         Ok(text)
     }
 
-    /// Puzzle inputs are personal, so this only works with a session cookie.
-    pub fn input(&mut self, year: u32, day: u32) -> Result<Option<String>> {
-        if self.cookie.is_none() {
-            return Ok(None);
-        }
-        let path = self
-            .cache_dir
-            .join("raw")
-            .join(year.to_string())
-            .join("inputs")
-            .join(format!("day-{day:02}.txt"));
-        let body = self.get_cached(&format!("{BASE_URL}/{year}/day/{day}/input"), &path)?;
-        Ok(Some(body))
-    }
-
-    fn get_cached(&mut self, url: &str, cache_path: &Path) -> Result<String> {
-        self.get_cached_with_ttl(url, cache_path, None, false)
-    }
-
-    fn get_cached_with_ttl(
-        &mut self,
-        url: &str,
-        cache_path: &Path,
-        ttl: Option<Duration>,
-        force: bool,
-    ) -> Result<String> {
-        if !force && !self.refresh {
-            let fresh = match ttl {
-                Some(ttl) => fs::metadata(cache_path)
-                    .and_then(|meta| meta.modified())
-                    .ok()
-                    .and_then(|modified| modified.elapsed().ok())
-                    .is_some_and(|age| age < ttl),
-                None => true,
-            };
-            if fresh
-                && let Ok(cached) = fs::read_to_string(cache_path)
-                && !cached.trim().is_empty()
-            {
-                debug!(%url, path = %cache_path.display(), "cache hit");
-                return Ok(cached);
-            }
-        }
-
-        debug!(%url, "fetching");
-        let body = self.get(url)?;
-        if body.trim().is_empty() {
-            bail!("empty response from {url}");
-        }
-        if let Some(parent) = cache_path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
-        fs::write(cache_path, &body)
-            .with_context(|| format!("writing cache file {}", cache_path.display()))?;
-        Ok(body)
-    }
-
     fn get(&mut self, url: &str) -> Result<String> {
         let mut last_error = None;
 
@@ -213,6 +110,9 @@ impl Fetcher {
                         .read_to_string()
                         .with_context(|| format!("reading body of {url}"))?;
                     if status == 200 {
+                        if body.trim().is_empty() {
+                            bail!("empty response from {url}");
+                        }
                         debug!(%url, status, bytes = body.len(), "fetched");
                         return Ok(body);
                     }
@@ -250,8 +150,8 @@ impl Fetcher {
     fn throttle(&mut self) {
         if let Some(last) = self.last_request {
             let elapsed = last.elapsed();
-            if elapsed < self.delay {
-                thread::sleep(self.delay - elapsed);
+            if elapsed < REQUEST_DELAY {
+                thread::sleep(REQUEST_DELAY - elapsed);
             }
         }
         self.last_request = Some(Instant::now());

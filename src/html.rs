@@ -1,59 +1,14 @@
 use ego_tree::NodeRef;
 use scraper::{ElementRef, Html, Node, Selector};
 
-use crate::model::{Example, Part, Puzzle, YearIndex};
+use crate::aoc::now_unix;
+use crate::model::{Part, Puzzle};
 
 const BASE_URL: &str = "https://adventofcode.com";
 
-/// Parse a year calendar page, yielding every day that exists for that year.
-pub fn parse_calendar(year: u32, html: &str) -> YearIndex {
-    let doc = Html::parse_document(html);
-    let selector = Selector::parse("a[href]").expect("valid selector");
-    let prefix = format!("/{year}/day/");
-
-    let mut days: Vec<u32> = Vec::new();
-    for anchor in doc.select(&selector) {
-        let Some(href) = anchor.value().attr("href") else {
-            continue;
-        };
-        let Some(rest) = href.strip_prefix(&prefix) else {
-            continue;
-        };
-        if let Ok(day) = rest.parse::<u32>()
-            && (1..=25).contains(&day)
-            && !days.contains(&day)
-        {
-            days.push(day);
-        }
-    }
-    days.sort_unstable();
-
-    YearIndex {
-        year,
-        url: format!("{BASE_URL}/{year}"),
-        days: days
-            .into_iter()
-            .map(|day| crate::model::DayEntry {
-                day,
-                title: None,
-                scraped: false,
-                parts_captured: 0,
-                tests: 0,
-                input: None,
-            })
-            .collect(),
-    }
-}
-
-/// Parse a day page into a puzzle. `answers` are filled from the session-only
-/// "Your puzzle answer was ..." paragraphs when present.
-pub fn parse_day(
-    year: u32,
-    day: u32,
-    html: &str,
-    authenticated: bool,
-    input: Option<String>,
-) -> Puzzle {
+/// Parse a day page into a Puzzle. Part Two is present only when AoC rendered
+/// it (that is, when the request carried a session that has solved Part One).
+pub fn parse_day(year: u32, day: u32, html: &str) -> Puzzle {
     let doc = Html::parse_document(html);
     let article_selector = Selector::parse("article.day-desc").expect("valid selector");
 
@@ -68,19 +23,12 @@ pub fn parse_day(
     let parts: Vec<Part> = articles
         .iter()
         .enumerate()
-        .map(|(i, article)| {
-            let heading = heading_text(*article);
-            Part {
-                number: (i + 1) as u8,
-                html: article.inner_html(),
-                markdown: render_markdown(*article, &puzzle_url),
-                examples: extract_examples(*article),
-                heading,
-            }
+        .map(|(index, article)| Part {
+            number: (index + 1) as u8,
+            heading: heading_text(*article),
+            markdown: render_markdown(*article, &puzzle_url),
         })
         .collect();
-
-    let answers = extract_answers(&doc);
 
     Puzzle {
         year,
@@ -88,14 +36,11 @@ pub fn parse_day(
         title,
         url: puzzle_url,
         fetched_at: now_unix(),
-        authenticated,
         parts,
-        answers,
-        input,
     }
 }
 
-/// Render a puzzle article (or any subtree) as Markdown.
+/// Render a Puzzle article (or any subtree) as Markdown.
 pub fn render_markdown(el: ElementRef<'_>, base_url: &str) -> String {
     let mut out = String::new();
     render_children(el, &mut out, base_url);
@@ -302,168 +247,6 @@ fn extract_title(heading: &str) -> Option<String> {
     (!title.is_empty()).then(|| title.to_string())
 }
 
-/// Walk the article in document order and pair each `<pre>` input with the
-/// highlighted answer that follows it. AoC marks answers with `<code><em>`.
-fn extract_examples(article: ElementRef<'_>) -> Vec<Example> {
-    let mut flat = Vec::new();
-    flatten(*article, &mut flat);
-
-    let pre_nodes: Vec<usize> = flat
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| is_element(n, "pre"))
-        .map(|(i, _)| i)
-        .collect();
-
-    let mut examples = Vec::new();
-    for (pos, &index) in pre_nodes.iter().enumerate() {
-        let Some(pre) = ElementRef::wrap(flat[index]) else {
-            continue;
-        };
-        let input = pre
-            .text()
-            .collect::<String>()
-            .trim_end_matches('\n')
-            .to_string();
-        if input.is_empty() {
-            continue;
-        }
-
-        // Only code blocks introduced as examples are treated as examples.
-        // AoC also uses <pre> for tables, maps, and rule listings.
-        let intro_start = if pos == 0 { 0 } else { pre_nodes[pos - 1] + 1 };
-        if !has_example_cue(&flat[intro_start..index]) {
-            continue;
-        }
-
-        let end = pre_nodes.get(pos + 1).copied().unwrap_or(flat.len());
-        let expected = find_answer(&flat[index + 1..end]);
-        examples.push(Example { input, expected });
-    }
-    examples
-}
-
-fn has_example_cue(nodes: &[NodeRef<'_, Node>]) -> bool {
-    let mut text = String::new();
-    for node in nodes {
-        if let Node::Text(t) = node.value() {
-            text.push_str(&t.text);
-        }
-    }
-    let text = text.to_lowercase();
-    [
-        "for example",
-        "example:",
-        "examples:",
-        "for instance",
-        "suppose",
-        "consider",
-        "given the following",
-        "e.g.",
-        "such as",
-        "here is",
-        "here are",
-        "sample",
-    ]
-    .iter()
-    .any(|cue| text.contains(cue))
-}
-
-fn find_answer(nodes: &[NodeRef<'_, Node>]) -> Option<String> {
-    let mut emphasized = None;
-    let mut cued = None;
-    let mut trailing_text = String::new();
-    for node in nodes {
-        let Some(el) = ElementRef::wrap(*node) else {
-            if let Node::Text(text) = node.value() {
-                trailing_text.push_str(&text.text);
-                keep_last_chars(&mut trailing_text, 120);
-            }
-            continue;
-        };
-        if el.value().name() != "code" {
-            continue;
-        }
-        let text = el.text().collect::<String>();
-        let text = text.trim();
-        if text.is_empty() || text.len() > 60 {
-            continue;
-        }
-        let is_emphasized = el
-            .select(&Selector::parse("em").expect("valid selector"))
-            .next()
-            .is_some();
-        let cue = trailing_text.to_lowercase();
-        let answer_cue = [
-            "answer is",
-            "answer would be",
-            "produces",
-            "results in",
-            "output is",
-            "would give",
-        ]
-        .iter()
-        .any(|needle| cue.contains(needle));
-        if is_emphasized {
-            // AoC highlights the final answer; the last highlight in the
-            // window wins so multi-step examples resolve to the end result.
-            emphasized = Some(text.to_string());
-        } else if answer_cue {
-            cued = Some(text.to_string());
-        }
-    }
-    emphasized.or(cued)
-}
-
-fn flatten<'a>(node: NodeRef<'a, Node>, out: &mut Vec<NodeRef<'a, Node>>) {
-    for child in node.children() {
-        out.push(child);
-        flatten(child, out);
-    }
-}
-
-fn keep_last_chars(text: &mut String, max: usize) {
-    let count = text.chars().count();
-    if count > max {
-        let cut = text
-            .char_indices()
-            .nth(count - max)
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        text.drain(..cut);
-    }
-}
-
-fn is_element(node: &NodeRef<'_, Node>, tag: &str) -> bool {
-    matches!(node.value(), Node::Element(el) if el.name() == tag)
-}
-
-fn extract_answers(doc: &Html) -> Vec<Option<String>> {
-    let selector = Selector::parse("main p").expect("valid selector");
-    let code_selector = Selector::parse("code").expect("valid selector");
-
-    let mut answers = Vec::new();
-    for p in doc.select(&selector) {
-        let text = p.text().collect::<String>();
-        if !text.contains("Your puzzle answer was") {
-            continue;
-        }
-        let answer = p
-            .select(&code_selector)
-            .next()
-            .map(|c| c.text().collect::<String>().trim().to_string());
-        answers.push(answer);
-    }
-    answers
-}
-
-pub fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,16 +266,13 @@ mod tests {
       <article class="day-desc">
         <h2>--- Part Two ---</h2>
         <p>More text.</p>
-        <p>For example:</p>
-        <pre><code>abc</code></pre>
-        <p>This produces <code>42</code>.</p>
       </article>
     </main></body></html>
     "#;
 
     #[test]
     fn parses_title_and_parts() {
-        let puzzle = parse_day(2021, 3, DAY_HTML, false, None);
+        let puzzle = parse_day(2021, 3, DAY_HTML);
         assert_eq!(puzzle.title, "Binary Diagnostic");
         assert_eq!(puzzle.parts.len(), 2);
         assert_eq!(puzzle.parts[0].number, 1);
@@ -501,37 +281,12 @@ mod tests {
 
     #[test]
     fn renders_markdown() {
-        let puzzle = parse_day(2021, 3, DAY_HTML, false, None);
+        let puzzle = parse_day(2021, 3, DAY_HTML);
         let md = &puzzle.parts[0].markdown;
         assert!(md.contains("`inline`"));
         assert!(md.contains("*emphasis*"));
         assert!(md.contains("```\n00100\n11110\n```"));
         assert!(md.contains("- first\n- second"));
-    }
-
-    #[test]
-    fn extracts_examples_and_answers() {
-        let puzzle = parse_day(2021, 3, DAY_HTML, false, None);
-        assert_eq!(puzzle.parts[0].examples.len(), 1);
-        assert_eq!(puzzle.parts[0].examples[0].input, "00100\n11110");
-        assert_eq!(puzzle.parts[0].examples[0].expected.as_deref(), Some("198"));
-        assert_eq!(puzzle.parts[1].examples[0].expected.as_deref(), Some("42"));
-    }
-
-    #[test]
-    fn parses_calendar_days() {
-        let html = r#"<a href="/2025/day/1">1</a><a href="/2025/day/12">12</a>
-                      <a href="/2025/about">about</a><a href="/2024/day/3">x</a>"#;
-        let index = parse_calendar(2025, html);
-        let days: Vec<u32> = index.days.iter().map(|d| d.day).collect();
-        assert_eq!(days, vec![1, 12]);
-    }
-
-    #[test]
-    fn trims_answer_buffer_on_char_boundaries() {
-        let mut text = String::from("αβγδε ζηθ");
-        keep_last_chars(&mut text, 2);
-        assert_eq!(text, "ηθ");
     }
 
     #[test]
