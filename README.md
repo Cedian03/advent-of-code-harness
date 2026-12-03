@@ -162,7 +162,9 @@ add cases there; `run` reads that directory.
 - If OpenCode is missing or returns nothing usable, `init` warns and continues.
   `run` still works on the real Input, and you can add cases by hand.
 
-Pick a model or binary through the environment:
+Extraction defaults to a text model, `opencode/deepseek-v4.1-flash-free`, because
+the configured OpenCode default can be a tool-call-only model that never
+returns final text. Override it through the environment:
 
 ```sh
 HARNESS_EXTRACT_MODEL=openrouter/anthropic/claude-sonnet-4 harness init 2025/2
@@ -172,7 +174,8 @@ HARNESS_OPENCODE_BIN=/path/to/opencode harness init 2025/2
 The harness stores no model credentials and talks to no provider. It runs:
 
 ```sh
-opencode run --format json --archived --thinking --file .aoc/2025/02/puzzle.md "<prompt>"
+opencode run --model <model> --format json --archived --thinking \
+  --file .aoc/2025/02/puzzle.md "<prompt>"
 ```
 
 ## Session cookie

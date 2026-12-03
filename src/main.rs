@@ -54,6 +54,10 @@ struct InitArgs {
     force: bool,
 }
 
+/// The OpenCode default can be a tool-call-only model, which never returns
+/// final text. Use a text model unless the user asked for another one.
+const DEFAULT_EXTRACT_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+
 #[derive(Args)]
 struct RunArgs {
     /// Day to run, optionally one Part: 2025/2 or 2025/2-1
@@ -228,10 +232,13 @@ fn extract_examples(
         return Some(cached);
     }
 
-    println!("extracting examples with opencode...");
-    let model = std::env::var("HARNESS_EXTRACT_MODEL").ok();
+    let model = std::env::var("HARNESS_EXTRACT_MODEL")
+        .ok()
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_EXTRACT_MODEL.to_string());
+    println!("extracting examples with opencode ({model})...");
     let opencode = std::env::var("HARNESS_OPENCODE_BIN").unwrap_or_else(|_| "opencode".to_string());
-    match extract::examples_with_opencode(Path::new(&opencode), statement_path, model.as_deref()) {
+    match extract::examples_with_opencode(Path::new(&opencode), statement_path, Some(&model)) {
         Ok(tests) => {
             if let Err(err) = extract::cache_examples(Path::new(ARCHIVE), day, statement, &tests) {
                 eprintln!("warning: could not cache examples: {err:#}");
