@@ -364,6 +364,7 @@ fn run_example(
     test: &TestCase,
     failures: &mut usize,
 ) -> Result<()> {
+    println!("  example {index:02}  running...");
     let outcome = runner::execute(solution, part, &test.input)?;
     let actual = answer_from_stdout(&outcome.stdout)
         .unwrap_or("")
@@ -392,17 +393,12 @@ fn run_example(
                 &actual
             }
         );
-        if !outcome.stdout.trim().is_empty() && outcome.stdout.trim() != actual {
-            print_block("stdout", outcome.stdout.trim());
-        }
-        if !outcome.stderr.trim().is_empty() {
-            print_block("stderr", outcome.stderr.trim());
-        }
     }
     Ok(())
 }
 
 fn run_input(solution: &Runner, part: u8, input: &str, failures: &mut usize) -> Result<()> {
+    println!("  input       running...");
     let outcome = runner::execute(solution, part, input)?;
     let answer = answer_from_stdout(&outcome.stdout).unwrap_or("");
     let millis = outcome.elapsed.as_millis();
@@ -422,12 +418,6 @@ fn run_input(solution: &Runner, part: u8, input: &str, failures: &mut usize) -> 
             "  input       FAIL  exit {}  {millis}ms",
             exit_label(outcome.code)
         );
-        if !outcome.stdout.trim().is_empty() {
-            print_block("stdout", outcome.stdout.trim());
-        }
-        if !outcome.stderr.trim().is_empty() {
-            print_block("stderr", outcome.stderr.trim());
-        }
     }
     Ok(())
 }
@@ -443,13 +433,6 @@ fn print_input(input: &str) {
         return;
     }
     for line in input.lines() {
-        println!("      {line}");
-    }
-}
-
-fn print_block(label: &str, text: &str) {
-    println!("    {label}:");
-    for line in text.lines() {
         println!("      {line}");
     }
 }

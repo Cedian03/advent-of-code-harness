@@ -1,6 +1,7 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -76,6 +77,11 @@ pub fn execute(runner: &Runner, part: u8, input: &str) -> Result<Outcome> {
             let mut command = Command::new(program);
             command.args(args);
             command.arg(part.to_string());
+            if program == Path::new("python3") {
+                // Python block-buffers stdout when it is a pipe, which would
+                // hide output until the process exits. `--cmd` is left alone.
+                command.env("PYTHONUNBUFFERED", "1");
+            }
             command
         }
     };
@@ -97,23 +103,60 @@ pub fn execute(runner: &Runner, part: u8, input: &str) -> Result<Outcome> {
         let _ = stdin.write_all(input.as_bytes());
     }
 
-    let output = child
-        .wait_with_output()
+    let stdout = child
+        .stdout
+        .take()
+        .context("capturing the solution's stdout")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("capturing the solution's stderr")?;
+    let out_thread = thread::spawn(move || copy_live(stdout, true));
+    let err_thread = thread::spawn(move || copy_live(stderr, false));
+    let status = child
+        .wait()
         .with_context(|| format!("running {runner:?}"))?;
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
     let elapsed = started.elapsed();
     debug!(
-        success = output.status.success(),
+        success = status.success(),
         millis = elapsed.as_millis() as u64,
-        stdout_bytes = output.stdout.len(),
-        stderr_bytes = output.stderr.len(),
+        stdout_bytes = stdout.len(),
+        stderr_bytes = stderr.len(),
         "solution finished"
     );
 
     Ok(Outcome {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        success: output.status.success(),
-        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        success: status.success(),
+        code: status.code(),
         elapsed,
     })
+}
+
+/// Copy a child stream to the terminal while keeping the bytes for the Answer.
+fn copy_live<R: Read>(mut reader: R, to_stdout: bool) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut buffer = [0u8; 8 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                all.extend_from_slice(&buffer[..n]);
+                if to_stdout {
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(&buffer[..n]);
+                    let _ = out.flush();
+                } else {
+                    let mut err = std::io::stderr().lock();
+                    let _ = err.write_all(&buffer[..n]);
+                    let _ = err.flush();
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    all
 }

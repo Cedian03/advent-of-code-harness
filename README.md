@@ -80,6 +80,10 @@ when a Part has no case directory, and writes `solve.py` only when absent.
 Bare `run` executes every Example case, then the real Input, for every Part in
 the captured Puzzle. It never stops at the first failure.
 
+`solve.py`'s stdout and stderr are streamed as each case runs. The harness still
+captures the output to extract the Answer, but it does not repeat the streamed
+stdout/stderr in the failure report.
+
 ```
 2025/2 — Inventory Management
 
