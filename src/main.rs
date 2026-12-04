@@ -68,6 +68,10 @@ struct RunArgs {
     #[arg(value_parser = address::parse_address)]
     target: Address,
 
+    /// Run only the examples, skipping the real input
+    #[arg(long)]
+    examples: bool,
+
     /// Override the solution command (sh -c; input on stdin, Part as $1)
     #[arg(long)]
     cmd: Option<String>,
@@ -324,7 +328,11 @@ fn run_command(args: RunArgs) -> Result<()> {
         .into_iter()
         .filter(|test| parts.contains(&test.part))
         .collect();
-    let input = fs::read_to_string(input_path(archive, day)).ok();
+    let input = if args.examples {
+        None
+    } else {
+        fs::read_to_string(input_path(archive, day)).ok()
+    };
 
     match &puzzle {
         Some(puzzle) => println!("{day} — {}", puzzle.title),
@@ -350,7 +358,7 @@ fn run_command(args: RunArgs) -> Result<()> {
         }
     }
 
-    if input.is_none() {
+    if input.is_none() && !args.examples {
         println!();
         println!("no input imported; run `harness init {day} --input FILE`");
     }

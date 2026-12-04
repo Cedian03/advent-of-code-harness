@@ -50,7 +50,7 @@ Spans are not addresses. This tool works one Day at a time.
 | Command | Purpose | Arguments |
 | --- | --- | --- |
 | `init <day>` | Fetch the Puzzle, Examples, Input, and scaffold `solve.py` | `--refresh`, `--refresh-examples`, `--input FILE`, `--force` |
-| `run <day>[-<part>]` | Run the Examples and the real Input | `--cmd CMD` |
+| `run <day>[-<part>]` | Run the Examples and the real Input | `--examples`, `--cmd CMD` |
 | `submit <day>-<part>` | Post one Answer | optional `ANSWER`, `--cmd CMD` |
 
 There are no global flags. `.aoc/` and `solutions/` are always relative to the
@@ -82,6 +82,9 @@ when a Part has no case directory, and writes `solve.py` only when absent.
 
 Bare `run` executes every Example case, then the real Input, for every Part in
 the captured Puzzle. It never stops at the first failure.
+
+`--examples` runs only the Example cases and skips the real Input, which is
+handy while you are still prototyping a Solution.
 
 `solve.py`'s stdout and stderr are streamed as each case runs. The harness still
 captures the output to extract the Answer, but it does not repeat the streamed
